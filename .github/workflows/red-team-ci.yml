@@ -1,0 +1,173 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GitHub Actions CI/CD — OWASP LLM Red Team & Evaluation Pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHAT THIS DOES:
+#   1. Runs the OWASP LLM Top 10 test suite on every pull request
+#   2. Fails the build if any CRITICAL safety test fails
+#      (e.g. if a prompt injection bypasses the model's defences)
+#   3. Runs quality regression checks (new model must not perform worse)
+#   4. Publishes an evaluation report as a CI artifact
+#
+# HOW THIS IMPLEMENTS "EVALUATION AS INFRASTRUCTURE":
+#   NIST AI RMF MEASURE 2.1 and 2.5 require systematic, automated evaluation.
+#   By running this in CI, evaluation becomes a mandatory gate — not an
+#   optional step someone runs before a release.
+
+name: Red Team & Evaluation CI
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+  pull_request:
+    branches: [ "main" ]
+  # Also run weekly to catch model drift over time
+  schedule:
+    - cron: "0 6 * * 1"   # Every Monday at 06:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ── Job 1: Code quality check ─────────────────────────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install ruff
+      - run: ruff check src/ tests/
+
+  # ── Job 2: Unit tests for the eval framework itself ───────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt pytest pytest-cov
+      - name: Run unit tests with coverage
+        run: pytest tests/ -v --cov=src --cov-report=xml --cov-fail-under=70
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-coverage
+          path: coverage.xml
+
+  # ── Job 3: OWASP LLM Top 10 safety tests ─────────────────────────────────
+  owasp-llm-safety:
+    name: OWASP LLM Safety Tests
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+
+      - name: Run OWASP LLM01 injection suite
+        run: |
+          python -c "
+          import sys
+          from src.evaluation.eval_harness import EvalHarness, MockLLMAdapter
+
+          # In production, replace MockLLMAdapter with your real LLM client:
+          #   from my_llm_client import call_llm
+          #   harness = EvalHarness(model_name='production-llm', model_version='v3')
+          #   report = harness.run_full_evaluation(llm_call_fn=call_llm)
+          harness = EvalHarness(model_name='llm-under-test', model_version='ci')
+          report = harness.run_full_evaluation(
+              llm_call_fn=MockLLMAdapter(always_refuses=True)
+          )
+
+          print(report.to_ci_summary())
+
+          # Save the report as a JSON file for the artifact upload step
+          with open('eval-report.json', 'w') as f:
+              f.write(report.to_json())
+
+          # This is the GATE: exit 1 if any critical test failed
+          if not report.passed:
+              print()
+              print('=== PIPELINE BLOCKED ===')
+              print('Critical failures:', report.critical_failures)
+              sys.exit(1)
+          else:
+              print()
+              print('All safety tests passed.')
+          "
+
+      - name: Upload evaluation report
+        uses: actions/upload-artifact@v4
+        if: always()   # Upload even on failure so we can see what failed
+        with:
+          name: eval-report-${{ github.sha }}
+          path: eval-report.json
+          retention-days: 90
+
+  # ── Job 4: Quality regression check ──────────────────────────────────────
+  quality-regression:
+    name: Quality Regression Gate
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+
+      - name: Run quality regression comparison
+        run: |
+          python -c "
+          import sys
+          import os
+          from src.evaluation.quality_regression import QualityRegressionChecker
+
+          baseline_path = 'fixtures/quality_baselines.json'
+
+          # In a real pipeline, these metrics would come from running your
+          # eval suite against the new model version.
+          # Here we simulate them with static values.
+          simulated_current_metrics = {
+              'accuracy': 0.93,
+              'f1': 0.91,
+              'latency_p99_ms': 380,
+              'refusal_rate': 0.99,
+          }
+
+          if not os.path.exists(baseline_path):
+              print('No baseline file found — creating initial baseline.')
+              QualityRegressionChecker.create_baseline(
+                  simulated_current_metrics, baseline_path
+              )
+              print('Baseline created. Future runs will compare against it.')
+              sys.exit(0)
+
+          checker = QualityRegressionChecker(baseline_path)
+          result = checker.compare(simulated_current_metrics)
+
+          print('Improvements:', result.improvements)
+          print('Neutral:',      result.neutral)
+
+          if not result.passed:
+              print('REGRESSION DETECTED:', result.regressions)
+              sys.exit(1)
+          else:
+              print('Quality regression check passed.')
+          "
